@@ -2,11 +2,16 @@
   if (window.__savedRepliesForAiChatsLoaded) return;
   window.__savedRepliesForAiChatsLoaded = true;
 
-  const STORAGE_KEY = 'saved_replies_for_ai_chats_v1';
+  const LEGACY_STORAGE_KEY = 'saved_replies_for_ai_chats_v1';
+  const SETTINGS_KEY = 'saved_replies_for_ai_chats_settings_v1';
+  const DB_NAME = 'saved_replies_for_ai_chats_db';
+  const DB_VERSION = 1;
+  const DB_STORE = 'savedReplies';
   const responseById = new Map();
   const promptById = new Map();
   const state = { saved: [], showOnlySaved: false, panelOpen: false, scanTimer: 0, restoreScrollY: null, writeTimer: 0, resolvingSaved: false, shouldScrollToFirstSaved: false };
   let activeChatKey = '';
+  let dbPromise = null;
   const providerConfig = getProviderConfig();
 
   function getProviderConfig() {
@@ -67,8 +72,88 @@
   function savedIds() { return new Set(state.saved.map((item) => item.id)); }
   function getPromptFor(response) { const users = getUserTurns().filter((node) => node.compareDocumentPosition(response) & Node.DOCUMENT_POSITION_FOLLOWING); const prompt = users[users.length - 1] || null; return { element: prompt, text: prompt ? elementText(prompt) : document.title }; }
 
-  async function loadState() { const stored = await chrome.storage.local.get(STORAGE_KEY); const all = stored[STORAGE_KEY] || {}; activeChatKey = chatKey(); const current = all[activeChatKey] || {}; state.saved = Array.isArray(current.saved) ? current.saved : []; state.showOnlySaved = Boolean(current.showOnlySaved && state.saved.length > 0); }
-  async function saveState() { const stored = await chrome.storage.local.get(STORAGE_KEY); const all = stored[STORAGE_KEY] || {}; all[chatKey()] = { provider: providerConfig.name, title: document.title, url: location.href, saved: state.saved, showOnlySaved: state.showOnlySaved, updatedAt: Date.now() }; await chrome.storage.local.set({ [STORAGE_KEY]: all }); }
+  function openSavedDb() {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve, reject) => {
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        const store = db.objectStoreNames.contains(DB_STORE) ? request.transaction.objectStore(DB_STORE) : db.createObjectStore(DB_STORE, { keyPath: 'id' });
+        if (!store.indexNames.contains('chatKey')) store.createIndex('chatKey', 'chatKey', { unique: false });
+        if (!store.indexNames.contains('savedAt')) store.createIndex('savedAt', 'savedAt', { unique: false });
+        if (!store.indexNames.contains('provider')) store.createIndex('provider', 'provider', { unique: false });
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+      request.onblocked = () => reject(new Error('IndexedDB upgrade blocked'));
+    });
+    return dbPromise;
+  }
+  async function dbAction(mode, action) {
+    const db = await openSavedDb();
+    return new Promise((resolve, reject) => {
+      const transaction = db.transaction(DB_STORE, mode);
+      const store = transaction.objectStore(DB_STORE);
+      let result;
+      transaction.oncomplete = () => resolve(result);
+      transaction.onerror = () => reject(transaction.error);
+      transaction.onabort = () => reject(transaction.error || new Error('IndexedDB transaction aborted'));
+      result = action(store);
+    });
+  }
+  async function getSavedForChat(key) {
+    try {
+      const db = await openSavedDb();
+      return await new Promise((resolve, reject) => {
+        const transaction = db.transaction(DB_STORE, 'readonly');
+        const request = transaction.objectStore(DB_STORE).index('chatKey').getAll(key);
+        request.onsuccess = () => resolve((request.result || []).sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0)));
+        request.onerror = () => reject(request.error);
+      });
+    } catch (error) {
+      return [];
+    }
+  }
+  async function putSavedItem(item) {
+    const record = { ...item, chatKey: item.chatKey || chatKey() };
+    return dbAction('readwrite', (store) => store.put(record));
+  }
+  async function deleteSavedItem(id) {
+    return dbAction('readwrite', (store) => store.delete(id));
+  }
+  async function loadSettings() {
+    const stored = await chrome.storage.local.get(SETTINGS_KEY);
+    return stored[SETTINGS_KEY] || {};
+  }
+  async function saveSettings(settings) {
+    await chrome.storage.local.set({ [SETTINGS_KEY]: settings });
+  }
+  async function migrateLegacyStorage() {
+    const stored = await chrome.storage.local.get([LEGACY_STORAGE_KEY, SETTINGS_KEY]);
+    const settings = stored[SETTINGS_KEY] || {};
+    if (settings.indexedDbMigratedFromStorage) return settings;
+    const legacy = stored[LEGACY_STORAGE_KEY] || {};
+    const records = [];
+    Object.entries(legacy).forEach(([key, chat]) => {
+      const saved = Array.isArray(chat?.saved) ? chat.saved : [];
+      saved.forEach((item) => records.push({ ...item, chatKey: key, provider: item.provider || chat.provider, title: item.title || chat.title, url: item.url || chat.url }));
+    });
+    if (records.length) {
+      await dbAction('readwrite', (store) => {
+        records.forEach((record) => store.put(record));
+      });
+    }
+    settings.indexedDbMigratedFromStorage = true;
+    settings.chats = settings.chats || {};
+    Object.entries(legacy).forEach(([key, chat]) => {
+      settings.chats[key] = { ...(settings.chats[key] || {}), showOnlySaved: Boolean(chat?.showOnlySaved), provider: chat?.provider, title: chat?.title, url: chat?.url, updatedAt: chat?.updatedAt || Date.now() };
+    });
+    await saveSettings(settings);
+    await chrome.storage.local.remove(LEGACY_STORAGE_KEY);
+    return settings;
+  }
+  async function loadState() { const settings = await migrateLegacyStorage(); activeChatKey = chatKey(); state.saved = await getSavedForChat(activeChatKey); const current = settings.chats?.[activeChatKey] || {}; state.showOnlySaved = Boolean(current.showOnlySaved && state.saved.length > 0); }
+  async function saveState() { const settings = await loadSettings(); settings.chats = settings.chats || {}; settings.chats[chatKey()] = { ...(settings.chats[chatKey()] || {}), provider: providerConfig.name, title: document.title, url: location.href, showOnlySaved: state.showOnlySaved, updatedAt: Date.now() }; await saveSettings(settings); }
   function scheduleSaveState() { clearTimeout(state.writeTimer); state.writeTimer = setTimeout(() => { saveState().catch(() => {}); }, 140); }
   function updateFabCount() { const count = document.querySelector('#qcs-fab .qcs-fab-count'); if (count) count.textContent = String(state.saved.length); }
 
@@ -167,9 +252,9 @@
     response.querySelectorAll(':scope > .qcs-save-bar .qcs-save-button').forEach((button) => updateSaveButton(button, id, response));
   }
   function updateSaveButton(button, id, response) { const streaming = responseIsStreaming(response || button.closest('.qcs-chat-response')); const isSaved = savedIds().has(id); button.disabled = streaming; button.classList.toggle('qcs-saved', isSaved); button.classList.toggle('qcs-disabled', streaming); button.innerHTML = '<span class="qcs-save-mark">' + (streaming ? '…' : (isSaved ? '✓' : '+')) + '</span><span>' + (streaming ? 'Generating…' : (isSaved ? 'Saved response' : 'Save response')) + '</span>'; }
-  async function saveResponse(response) { if (responseIsStreaming(response)) { showToast('Wait until the response finishes'); ensureSaveBars(response, getResponseId(elementText(response))); return; } const text = elementText(response); if (text.length < 12) return; const id = getResponseId(text); if (savedIds().has(id)) { response.classList.remove('qcs-saved-response'); response.querySelectorAll(':scope > .qcs-save-bar .qcs-save-button').forEach((button) => updateSaveButton(button, id, response)); await removeSaved(id); showToast('Removed from saved'); return; } const prompt = getPromptFor(response); response.dataset.qcsSavedFinal = 'true'; response.classList.add('qcs-saved-response'); state.saved = [{ id, responseText: text, promptText: prompt.text, provider: providerConfig.name, url: location.href, title: document.title, savedAt: Date.now() }, ...state.saved.filter((saved) => saved.id !== id)]; response.querySelectorAll(':scope > .qcs-save-bar .qcs-save-button').forEach((button) => updateSaveButton(button, id, response)); updateFabCount(); scheduleSaveState(); renderPanel(); updateVisibility(); showToast('Saved response'); }
-  async function addSaved(item) { state.saved = [{ ...item, provider: providerConfig.name, url: location.href, title: document.title, savedAt: Date.now() }, ...state.saved.filter((saved) => saved.id !== item.id)]; updateFabCount(); scheduleSaveState(); renderPanel(); updateVisibility(); }
-  async function removeSaved(id, shouldRender = true) { state.saved = state.saved.filter((item) => item.id !== id); if (!state.saved.length && state.showOnlySaved) state.showOnlySaved = false; updateFabCount(); scheduleSaveState(); document.querySelectorAll('[data-qcs-id="' + CSS.escape(id) + '"]').forEach((element) => { element.classList.remove('qcs-saved-response'); element.querySelectorAll(':scope > .qcs-save-bar .qcs-save-button').forEach((button) => updateSaveButton(button, id, element)); }); if (shouldRender) renderPanel(); updateVisibility(); }
+  async function saveResponse(response) { if (responseIsStreaming(response)) { showToast('Wait until the response finishes'); ensureSaveBars(response, getResponseId(elementText(response))); return; } const text = elementText(response); if (text.length < 12) return; const id = getResponseId(text); if (savedIds().has(id)) { response.classList.remove('qcs-saved-response'); response.querySelectorAll(':scope > .qcs-save-bar .qcs-save-button').forEach((button) => updateSaveButton(button, id, response)); await removeSaved(id); showToast('Removed from saved'); return; } const prompt = getPromptFor(response); const item = { id, chatKey: chatKey(), responseText: text, promptText: prompt.text, provider: providerConfig.name, url: location.href, title: document.title, savedAt: Date.now() }; response.dataset.qcsSavedFinal = 'true'; response.classList.add('qcs-saved-response'); state.saved = [item, ...state.saved.filter((saved) => saved.id !== id)]; response.querySelectorAll(':scope > .qcs-save-bar .qcs-save-button').forEach((button) => updateSaveButton(button, id, response)); updateFabCount(); putSavedItem(item).catch(() => showToast('Could not save response')); scheduleSaveState(); renderPanel(); updateVisibility(); showToast('Saved response'); }
+  async function addSaved(item) { const record = { ...item, chatKey: chatKey(), provider: providerConfig.name, url: location.href, title: document.title, savedAt: Date.now() }; state.saved = [record, ...state.saved.filter((saved) => saved.id !== item.id)]; updateFabCount(); putSavedItem(record).catch(() => showToast('Could not save response')); scheduleSaveState(); renderPanel(); updateVisibility(); }
+  async function removeSaved(id, shouldRender = true) { state.saved = state.saved.filter((item) => item.id !== id); if (!state.saved.length && state.showOnlySaved) state.showOnlySaved = false; updateFabCount(); deleteSavedItem(id).catch(() => {}); scheduleSaveState(); document.querySelectorAll('[data-qcs-id="' + CSS.escape(id) + '"]').forEach((element) => { element.classList.remove('qcs-saved-response'); element.querySelectorAll(':scope > .qcs-save-bar .qcs-save-button').forEach((button) => updateSaveButton(button, id, element)); }); if (shouldRender) renderPanel(); updateVisibility(); }
 
   function scanResponses() {
     buildShell(); responseById.clear(); promptById.clear(); const ids = savedIds();
